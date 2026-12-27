@@ -79,6 +79,16 @@ fn show(s: &str) -> &str {
 }
 impl Sample {
     pub(crate) fn headers(&mut self, headers: &http::HeaderMap, phase: &str) {
+        // A payload label alone cannot tell us whether the server sent headers.
+        if self.phase.is_empty()
+            && !headers.is_empty()
+            && matches!(
+                phase,
+                "codex.response.metadata" | "response.metadata" | "HTTP" | "HTTP101"
+            )
+        {
+            self.phase = phase.into();
+        }
         let enabled = headers.get("x-codex-safety-buffering-enabled");
         let faster = headers.get("x-codex-safety-buffering-faster-model");
         if let Some(v) = enabled {
@@ -110,7 +120,15 @@ impl Sample {
         self.enabled == "true" && !matches!(self.faster.as_str(), "" | "empty" | "?")
     }
     fn missing(&self) -> bool {
-        self.enabled.is_empty() && self.faster.is_empty() && has(&self.model, "astra")
+        self.enabled.is_empty()
+            && self.faster.is_empty()
+            && (has(&self.model, "astra")
+                || (self.model.is_empty()
+                    && matches!(
+                        self.phase.as_str(),
+                        "codex.response.metadata" | "response.metadata"
+                    )
+                    && has(&self.payload, "astra")))
     }
 }
 
@@ -195,7 +213,10 @@ impl State {
                 self.absent = 0;
                 self.good = 0
             }
-            if has(&x.model, "luna") || self.absent >= 2 {
+            if has(&x.model, "luna")
+                || (x.model.is_empty() && has(&x.payload, "luna"))
+                || self.absent >= 2
+            {
                 self.since.get_or_insert_with(now);
             } else {
                 self.since = None;
@@ -356,6 +377,44 @@ mod tests {
         ] {
             assert!(!has(name, "luna"))
         }
+    }
+    #[test]
+    fn reused_socket_with_payload_label_only() {
+        let mut sample = Sample {
+            payload: "gpt-6.3-astra".into(),
+            reused: Some(true),
+            ..Default::default()
+        };
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-codex-safety-buffering-enabled", "true".parse().unwrap());
+        headers.insert(
+            "x-codex-safety-buffering-faster-model",
+            "gpt-6-luna".parse().unwrap(),
+        );
+        sample.headers(&headers, "codex.response.metadata");
+        let mut state = State::default();
+        for _ in 0..3 {
+            state.push("WS", &sample);
+            assert!(state.since.is_none());
+        }
+        let mut unknown = sample.clone();
+        unknown.enabled.clear();
+        unknown.faster.clear();
+        unknown.phase.clear();
+        assert!(!unknown.missing());
+        let mut missing = unknown.clone();
+        let mut other = http::HeaderMap::new();
+        other.insert("content-type", "application/json".parse().unwrap());
+        missing.headers(&other, "codex.response.metadata");
+        state.push("WS", &missing);
+        assert!(state.since.is_none());
+        state.push("WS", &missing);
+        assert!(state.since.is_some());
+        state.push("WS", &unknown);
+        assert!(state.since.is_none());
+        unknown.payload = "gpt-6-luna".into();
+        state.push("WS", &unknown);
+        assert!(state.since.is_some());
     }
     #[test]
     fn transitions() {

@@ -18,9 +18,15 @@ trust_level="trusted"
 """)
     master, slave = pty.openpty()
     fcntl.ioctl(slave,termios.TIOCSWINSZ,struct.pack("HHHH",42,140,0,0))
-    proc = subprocess.Popen([str(Path(__file__).resolve().with_name("codex")), "--no-alt-screen"],
-        cwd=work,env=dict(os.environ,CODEX_HOME=home,TERM="xterm-256color"),
-        stdin=slave,stdout=slave,stderr=slave,start_new_session=True)
+    # Give crossterm its own controlling terminal. Never attach to a parent client.
+    def child_terminal():
+        os.setsid()
+        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+    clean = {k:v for k,v in os.environ.items()
+             if not k.startswith(("HC_", "HERDR_", "CODEX_"))}
+    proc = subprocess.Popen([str(Path(__file__).resolve().with_name("codex")), "--no-daemon", "--no-alt-screen"],
+        cwd=work,env=dict(clean,CODEX_HOME=home,TERM="xterm-256color"),
+        stdin=slave,stdout=slave,stderr=slave,preexec_fn=child_terminal)
     def wait_for(marker):
         out = b""
         end = time.monotonic()+25

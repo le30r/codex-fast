@@ -2,7 +2,7 @@
 
 An independent build of [OpenAI Codex CLI](https://github.com/openai/codex) for **Windows x64** and **Apple Silicon**. Run it alongside `codex`. The two commands have separate installers and update channels. They share normal Codex settings, login, history, MCP servers, skills and sandbox policy.
 
-- **Windows paste** reads up to 1,024 console records at once on the native fallback path. The framed input parser skips redundant parsing inside a paste.
+- **Windows paste** reads up to 1,024 console records at once on the native fallback path. The TUI processes up to 32 ready characters per iteration during an unframed paste. The framed input parser skips redundant work.
 - **Passive diagnostics** add `/routing` and a conditional status line warning. No extra inference requests are made.
 - **Updates** stage a complete release before switching the active version. Open sessions keep their original binaries.
 
@@ -52,7 +52,20 @@ Use the same command in Herdr. The launcher preserves the working directory, arg
 
 Only exact management commands without arguments are intercepted. Use `codex-fast --upstream doctor` to reach the original subcommand or pass a matching one-word prompt. The upstream `update` command may operate on the official installation.
 
-## Troubleshooting
+## Repository layout
+
+| Directory | Contents |
+| --- | --- |
+| [src](src) | Rust launcher, updater and rollback |
+| [patches/common](patches/common) | Shared response diagnostics and TUI integration |
+| [patches/windows](patches/windows) | Win32 console reader, VT parser and TUI event dispatch |
+| [scripts](scripts) | Installers, scheduling, source builds and packaging |
+| [tests](tests) | Console, TUI and PTY benchmarks |
+| [.github](.github) | Release workflow and build revision |
+
+Source checkouts, compiler output and local test data live under `.local/` and stay out of Git.
+
+## Documentation
 
 - [Installation paths, recovery and removal](docs/operations.md)
 - [How the routing heuristic works and what it cannot establish](docs/routing.md)

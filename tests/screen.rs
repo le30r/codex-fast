@@ -93,7 +93,14 @@ trust_level="trusted"
         ),
     )
     .unwrap();
-    let mut cli = Command::new(&a[1])
+    let mut cmd = Command::new(&a[1]);
+    for (name, _) in env::vars_os() {
+        let key = name.to_string_lossy().to_ascii_uppercase();
+        if key.starts_with("HC_") || key.starts_with("HERDR_") || key.starts_with("CODEX_") {
+            cmd.env_remove(name);
+        }
+    }
+    let mut cli = cmd
         .current_dir(&work)
         .env("CODEX_HOME", &home)
         .args(["--no-daemon", "--no-alt-screen"])

@@ -2,7 +2,7 @@
 
 The command displays recent observations for the active Astra thread. It issues no requests. The warning **🔴 Luna suspected** is a heuristic based on client-visible metadata. It cannot verify the weights or deployment that produced a response.
 
-The client records an explicit Luna label in a response model header, or looks for two consecutive comparable responses labelled Astra that omit both buffering headers after at least two paired observations on the same transport. A normal observation clears the alert. Missing metadata, a warm-up socket and an isolated upgrade do not trigger it. A faster-model value naming Luna is a retry hint and does not by itself cause an alert.
+An explicit Luna label in a response model header or, if that header is absent, in `response.model`, triggers a warning. A second rule looks for two consecutive comparable responses labelled Astra that omit both buffering headers after at least two paired observations on the same transport. When only the payload identifies Astra, the second rule also requires a nonempty metadata header map in a response metadata event. A missing event cannot establish that the headers disappeared. A normal observation clears the alert. Missing metadata, a warm-up socket and an isolated upgrade do not trigger it. A faster-model value naming Luna is a retry hint and does not by itself cause an alert.
 
 | Field | Interpretation |
 |---|---|

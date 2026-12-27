@@ -23,7 +23,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-          fetch-depth: 2
+          fetch-depth: 6
       - id: latest
         shell: bash
         env:
@@ -35,21 +35,18 @@ jobs:
           rev=$(cat .github/revision)
           [[ $tag =~ ^rust-v[0-9]+\.[0-9]+\.[0-9]+$ && $rev =~ ^[0-9]+$ ]]
           id="${tag#rust-v}.$rev"
-          # A Mac-only probe fix can reuse a validated Windows bundle from the
-          # same release and the immediate parent push on this repository.
-          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/master ]] &&
-             git rev-parse --verify HEAD^ >/dev/null 2>&1 &&
-             git diff --quiet HEAD^ HEAD -- . ':(exclude)tests/bench-vt' ':(exclude).github/workflows/release.yml' ':(exclude)**.md'; then
-            parent=$(git rev-parse HEAD^)
-            previous=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs?event=push&branch=master&head_sha=$parent" --jq '.workflow_runs[0].id // empty')
-            if [[ "$previous" =~ ^[0-9]+$ ]]; then
-              asset=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$previous/artifacts" --jq '.artifacts[] | select(.name=="x86_64-pc-windows-msvc" and .expired==false) | [.id,.digest] | @tsv')
-              if [[ -n "$asset" ]]; then
-                read -r artifact digest <<< "$asset"
-                [[ "$artifact" =~ ^[0-9]+$ && "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          # Only reuse a recent master push with identical Windows inputs.
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/master ]]; then
+            for parent in $(git rev-list --max-count=5 --skip=1 --first-parent HEAD); do
+              git diff --quiet "$parent" HEAD -- . ':(exclude)tests/bench-vt' ':(exclude).github/workflows/release.yml' ':(exclude)**.md' || break
+              previous=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs?event=push&branch=master&head_sha=$parent" --jq '.workflow_runs[0].id // empty')
+              [[ "$previous" =~ ^[0-9]+$ ]] || continue
+              artifact=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$previous/artifacts" --jq '.artifacts[] | select(.name=="x86_64-pc-windows-msvc" and .expired==false) | .id')
+              if [[ "$artifact" =~ ^[0-9]+$ ]]; then
                 echo "windows=$artifact" >> "$GITHUB_OUTPUT"
+                break
               fi
-            fi
+            done
           fi
           # Reuse the previous Mac package only when the common inputs match.
           prior="fast-v${tag#rust-v}.$((rev-1))"
@@ -238,12 +235,7 @@ jobs:
           if [[ $(gh api "repos/$GITHUB_REPOSITORY/commits/master" --jq .sha) != "$GITHUB_SHA" ]]; then
             echo "Branch moved during build, checking for release input changes"
             gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...master" --jq '.files[].filename' > changed
-            if grep -qvE '\.md          sha256sum * > SHA256SUMS
-          { echo "Upstream OpenAI Codex rust-v${ID%.*}"; echo; cat patches-*.txt; echo; echo "Unsigned Windows build. macOS uses linker ad-hoc signatures, without notarization."; } > ../notes
-          if ! gh release view "fast-v$ID" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release create "fast-v$ID" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "codex-fast $ID" --notes-file ../notes ./*
-          fi
- changed; then echo "Superseded by newer release inputs"; exit 0; fi
+            if grep -qvE '\.md$' changed; then echo "Superseded by newer release inputs"; exit 0; fi
           fi
           cd dist
           sha256sum * > SHA256SUMS

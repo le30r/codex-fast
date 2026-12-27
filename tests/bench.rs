@@ -21,11 +21,13 @@ fn key(unit: u16, vk: u16, flags: u32, down: bool) -> INPUT_RECORD {
 }
 fn main() {
     let path = env::args().nth(1).unwrap();
-    // Never inject into the calling terminal.
+    // The launcher gives us a private CREATE_NO_WINDOW console. Do not
+    // allocate a new window, steal focus or inject into a shared terminal.
+    let mut processes = [0; 2];
     unsafe {
-        FreeConsole();
-        assert_ne!(AllocConsole(), 0);
+        assert_eq!(GetConsoleProcessList(processes.as_mut_ptr(), 2), 1);
     }
+    assert_eq!(processes[0], std::process::id());
     let input = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -33,6 +35,10 @@ fn main() {
         .unwrap();
     let h = input.as_raw_handle().cast();
     unsafe {
+        assert_ne!(
+            winapi::um::processenv::SetStdHandle(winapi::um::winbase::STD_INPUT_HANDLE, h),
+            0
+        );
         assert_ne!(SetConsoleMode(h, 0), 0);
     }
     let mut report = String::new();
@@ -92,7 +98,7 @@ fn main() {
             let mut result = String::new();
             for _ in data.chars() {
                 let (code, m, kind) = next();
-                assert!(m.is_empty() && kind == KeyEventKind::Press);
+                assert!(m.is_empty() && kind == KeyEventKind::Press, "unexpected event in {name}");
                 result.push(match code {
                     KeyCode::Char(c) => c,
                     KeyCode::Enter => '\r',

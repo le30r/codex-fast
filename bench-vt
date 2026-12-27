@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+"""Measure Codex's PTY output, never submit a prompt."""
+import fcntl, os, pty, select, struct, subprocess, tempfile, termios, time
+from pathlib import Path
+with tempfile.TemporaryDirectory() as home:
+    work = Path(home, "empty")
+    work.mkdir()
+    Path(home,"config.toml").write_text(f"""model_provider="localtest"
+model="local-test"
+check_for_update_on_startup=false
+[model_providers.localtest]
+name="localtest"
+base_url="http://127.0.0.1:9/v1"
+wire_api="responses"
+requires_openai_auth=false
+[projects.'{work.resolve()}']
+trust_level="trusted"
+""")
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave,termios.TIOCSWINSZ,struct.pack("HHHH",42,140,0,0))
+    proc = subprocess.Popen([str(Path(__file__).resolve().with_name("codex")), "--no-alt-screen"],
+        cwd=work,env=dict(os.environ,CODEX_HOME=home,TERM="xterm-256color"),
+        stdin=slave,stdout=slave,stderr=slave,start_new_session=True)
+    def wait_for(marker):
+        out = b""
+        end = time.monotonic()+25
+        while time.monotonic()<end:
+            if select.select([master],[],[],0.1)[0]:
+                data=os.read(master,65536)
+                if b"\x1b[6n" in data: os.write(master,b"\x1b[1;1R")
+                out=(out+data)[-100000:]
+                if marker in out: return
+            if proc.poll() is not None: break
+        raise RuntimeError("PTY marker missing")
+    try:
+        wait_for(b"shortcuts")
+        s="abc Привет 世界 😀\n"*1024
+        start=time.monotonic()
+        payload=memoryview(b"\x1b[200~"+s.encode()+b"\x1b[201~")
+        while payload: payload=payload[os.write(master,payload):]
+        wait_for(f"Pasted Content {len(s)} chars".encode())
+        print("PTY to placeholder, ms",round(1000*(time.monotonic()-start),1))
+    finally:
+        proc.terminate()
+        try: proc.wait(timeout=3)
+        except subprocess.TimeoutExpired: proc.kill();proc.wait()
+        os.close(master)
+        os.close(slave)

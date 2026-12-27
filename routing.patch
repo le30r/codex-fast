@@ -1,0 +1,357 @@
+diff --git a/codex-rs/codex-api/src/lib.rs b/codex-rs/codex-api/src/lib.rs
+--- a/codex-rs/codex-api/src/lib.rs
++++ b/codex-rs/codex-api/src/lib.rs
+@@ -14,5 +14,6 @@
+ pub(crate) mod requests;
+ mod responses_headers;
+-pub(crate) mod safety_buffering;
++pub mod routing;
++pub(crate) mod safety_buffering;
+ pub(crate) mod search;
+ pub(crate) mod sse;
+diff --git a/codex-rs/codex-api/src/endpoint/responses.rs b/codex-rs/codex-api/src/endpoint/responses.rs
+--- a/codex-rs/codex-api/src/endpoint/responses.rs
++++ b/codex-rs/codex-api/src/endpoint/responses.rs
+@@ -10,5 +10,5 @@
+ use crate::requests::headers::insert_header;
+ use crate::requests::headers::subagent_header;
+-use crate::sse::spawn_response_stream;
++use crate::sse::responses::spawn_observed_stream;
+ use crate::telemetry::SseTelemetry;
+ use codex_client::EncodedJsonBody;
+@@ -120,5 +120,6 @@
+                     headers.clone(),
+                     compression,
+-                    turn_state.clone(),
++                    turn_state.clone(),
++                    Some(&request.model),
+                 )
+                 .await;
+@@ -135,5 +136,5 @@
+             }
+         }
+-        self.stream_encoded(body, headers, compression, turn_state)
++        self.stream_encoded(body, headers, compression, turn_state, Some(&request.model))
+             .await
+     }
+@@ -159,5 +160,5 @@
+         let body = EncodedJsonBody::encode(&body)
+             .map_err(|e| ApiError::Stream(format!("failed to encode responses request: {e}")))?;
+-        self.stream_encoded(body, extra_headers, compression, turn_state)
++        self.stream_encoded(body, extra_headers, compression, turn_state, None)
+             .await
+     }
+@@ -169,6 +170,11 @@
+         compression: Compression,
+         turn_state: Option<Arc<OnceLock<String>>>,
+-    ) -> Result<ResponseStream, ApiError> {
+-        let request_compression = match compression {
++        routing_model: Option<&str>,
++    ) -> Result<ResponseStream, ApiError> {
++        let routing_thread = extra_headers.get("x-client-request-id")
++            .and_then(|v| v.to_str().ok()).map(str::to_owned);
++        let mut observation = routing_model.map(|model|
++            crate::routing::Observation::new(routing_thread.as_deref(), model, "SSE", None));
++        let request_compression = match compression {
+             Compression::None => RequestCompression::None,
+             Compression::Zstd => RequestCompression::Zstd,
+@@ -192,5 +198,9 @@
+             .await?;
+ 
+-        Ok(spawn_response_stream(
++        if let Some(obs) = &mut observation {
++            obs.sample.headers(&stream_response.headers, "HTTP");
++        }
++        Ok(spawn_observed_stream(
++            observation,
+             stream_response,
+             self.session.provider().stream_idle_timeout,
+diff --git a/codex-rs/codex-api/src/endpoint/responses_websocket/connector.rs b/codex-rs/codex-api/src/endpoint/responses_websocket/connector.rs
+--- a/codex-rs/codex-api/src/endpoint/responses_websocket/connector.rs
++++ b/codex-rs/codex-api/src/endpoint/responses_websocket/connector.rs
+@@ -47,5 +47,10 @@
+             self.provider.stream_idle_timeout,
+             server_reasoning_included,
+-            server_model,
++            server_model,
++            {
++                let mut sample = crate::routing::Sample::default();
++                sample.headers(_response.headers(), "HTTP101");
++                sample
++            },
+             uses_url_host,
+             telemetry,
+diff --git a/codex-rs/codex-api/src/endpoint/responses_websocket.rs b/codex-rs/codex-api/src/endpoint/responses_websocket.rs
+--- a/codex-rs/codex-api/src/endpoint/responses_websocket.rs
++++ b/codex-rs/codex-api/src/endpoint/responses_websocket.rs
+@@ -470,6 +470,7 @@
+     idle_timeout: Duration,
+     server_reasoning_included: bool,
+-    server_model: Option<String>,
+-    uses_url_host: bool,
++    server_model: Option<String>,
++    routing_upgrade: crate::routing::Sample,
++    uses_url_host: bool,
+     telemetry: Option<Arc<dyn WebsocketTelemetry>>,
+ }
+@@ -492,6 +493,7 @@
+         idle_timeout: Duration,
+         server_reasoning_included: bool,
+-        server_model: Option<String>,
+-        uses_url_host: bool,
++        server_model: Option<String>,
++        routing_upgrade: crate::routing::Sample,
++        uses_url_host: bool,
+         telemetry: Option<Arc<dyn WebsocketTelemetry>>,
+     ) -> Self {
+@@ -501,6 +503,7 @@
+             idle_timeout,
+             server_reasoning_included,
+-            server_model,
+-            uses_url_host,
++            server_model,
++            routing_upgrade,
++            uses_url_host,
+             telemetry,
+             routing_affinity,
+@@ -579,5 +582,11 @@
+             connection_reused,
+         };
+-        let request_text = Utf8Bytes::from(request_text);
++        if !connection_reused {
++            let mut upgrade = crate::routing::Observation::new(timing_log_context.thread_id.as_deref(),
++                &timing_log_context.model, "Upgrade", None);
++            upgrade.sample = self.routing_upgrade.clone();
++            upgrade.finish();
++        }
++        let request_text = Utf8Bytes::from(request_text);
+         on_encoded(request_text.as_ref());
+         let enriched = with_tool_results(request_text.as_str(), &ws_request.tool_results);
+@@ -1098,5 +1107,7 @@
+     completion: &mut Option<ResponseEvent>,
+ ) -> Result<(), ApiError> {
+-    let mut last_server_model: Option<String> = None;
++    let mut observation = crate::routing::Observation::new(timing_log_context.thread_id.as_deref(),
++        &timing_log_context.model, "WS", Some(timing_log_context.connection_reused));
++    let mut last_server_model: Option<String> = None;
+     let mut safety_buffering_treatment = SafetyBufferingTreatment::default();
+     if matches!(
+@@ -1264,5 +1275,6 @@
+                     engine_timing_tracker.record_timing(timing);
+                 }
+-                let model = event.response_model();
++                event.observe_routing(&mut observation);
++                let model = event.response_model();
+                 // Preserve terminal usage before any accompanying notification can block.
+                 let event = match process_responses_event(event) {
+@@ -1275,5 +1287,8 @@
+                         {
+                             *engine_timing = engine_timing_tracker.take_for_response(response_id);
+-                            *completion = Some(event);
++                            if !timing_log_context.warmup {
++                                observation.finish();
++                            }
++                            *completion = Some(event);
+                             Ok(None)
+                         } else {
+diff --git a/codex-rs/tui/src/slash_command.rs b/codex-rs/tui/src/slash_command.rs
+--- a/codex-rs/tui/src/slash_command.rs
++++ b/codex-rs/tui/src/slash_command.rs
+@@ -56,5 +56,6 @@
+     Diff,
+     Mention,
+-    Status,
++    Status,
++    Routing,
+     Daemon,
+     #[strum(to_string = "rc", serialize = "remote")]
+@@ -125,5 +126,6 @@
+             SlashCommand::Rc => "manage remote control for the local background server",
+             SlashCommand::Warnings => "view retained warnings and diagnostic details",
+-            SlashCommand::Status => "show current session configuration and token usage",
++            SlashCommand::Status => "show current session configuration and token usage",
++            SlashCommand::Routing => "inspect local response metadata (unconfirmed)",
+             SlashCommand::Cd => "change the current working directory",
+             SlashCommand::Pwd => "show the current working directory",
+@@ -220,5 +222,6 @@
+                 | SlashCommand::Diff
+                 | SlashCommand::Mention
+-                | SlashCommand::Status
++                | SlashCommand::Status
++                | SlashCommand::Routing
+                 | SlashCommand::Daemon
+                 | SlashCommand::Rc
+@@ -257,5 +260,6 @@
+                 | SlashCommand::Quit
+                 | SlashCommand::Exit
+-                | SlashCommand::Status
++                | SlashCommand::Status
++                | SlashCommand::Routing
+                 | SlashCommand::Rc
+                 | SlashCommand::Warnings
+@@ -306,5 +310,6 @@
+             | SlashCommand::Skills
+             | SlashCommand::Hooks
+-            | SlashCommand::Status
++            | SlashCommand::Status
++            | SlashCommand::Routing
+             | SlashCommand::Daemon
+             | SlashCommand::Rc
+diff --git a/codex-rs/tui/src/chatwidget/slash_dispatch.rs b/codex-rs/tui/src/chatwidget/slash_dispatch.rs
+--- a/codex-rs/tui/src/chatwidget/slash_dispatch.rs
++++ b/codex-rs/tui/src/chatwidget/slash_dispatch.rs
+@@ -632,5 +632,9 @@
+             )),
+             SlashCommand::Warnings => self.app_event_tx.send(AppEvent::OpenWarnings),
+-            SlashCommand::Status => {
++            SlashCommand::Routing => {
++                let id = self.thread_id.map(|id| id.to_string()).unwrap_or_default();
++                self.add_info_message(codex_api::routing::report(&id, self.current_model()), None);
++            }
++            SlashCommand::Status => {
+                 let quota_request = self.rate_limit_source().map(|_| uuid::Uuid::new_v4());
+                 self.show_status(quota_request);
+@@ -1448,5 +1452,6 @@
+         match cmd {
+             SlashCommand::Ide
+-            | SlashCommand::Status
++            | SlashCommand::Status
++            | SlashCommand::Routing
+             | SlashCommand::Daemon
+             | SlashCommand::Rc
+diff --git a/codex-rs/tui/src/chatwidget/status_surfaces.rs b/codex-rs/tui/src/chatwidget/status_surfaces.rs
+--- a/codex-rs/tui/src/chatwidget/status_surfaces.rs
++++ b/codex-rs/tui/src/chatwidget/status_surfaces.rs
+@@ -213,5 +213,7 @@
+             return;
+         }
+-        let enabled = !selections.status_line_items.is_empty();
++        let routing_alert = self.thread_id.is_some_and(|id|
++            codex_api::routing::suspected(&id.to_string(), self.current_model()));
++        let enabled = routing_alert || !selections.status_line_items.is_empty();
+         self.bottom_pane.set_status_line_enabled(enabled);
+         if !enabled {
+@@ -220,6 +222,9 @@
+         }
+ 
+-        let mut segments = Vec::new();
+-        for item in &selections.status_line_items {
++        let mut segments = Vec::new();
++        if routing_alert {
++            segments.push((StatusLineItem::ModelName, "🔴 Luna suspected".to_string()));
++        }
++        for item in &selections.status_line_items {
+             if let Some(value) = self.status_line_value_for_item(*item) {
+                 segments.push((*item, value));
+diff --git a/codex-rs/codex-api/src/sse/responses.rs b/codex-rs/codex-api/src/sse/responses.rs
+--- a/codex-rs/codex-api/src/sse/responses.rs
++++ b/codex-rs/codex-api/src/sse/responses.rs
+@@ -42,5 +42,15 @@
+ const FINAL_CHUNK_TIMEOUT: Duration = Duration::from_millis(100);
+ 
+-pub fn spawn_response_stream(
++pub fn spawn_response_stream(
++    stream_response: StreamResponse,
++    idle_timeout: Duration,
++    telemetry: Option<Arc<dyn SseTelemetry>>,
++    turn_state: Option<Arc<OnceLock<String>>>,
++) -> ResponseStream {
++    spawn_observed_stream(None, stream_response, idle_timeout, telemetry, turn_state)
++}
++
++pub(crate) fn spawn_observed_stream(
++    observation: Option<crate::routing::Observation>,
+     stream_response: StreamResponse,
+     idle_timeout: Duration,
+@@ -101,6 +111,7 @@
+             idle_timeout,
+             telemetry,
+-            safety_buffering_treatment,
+-            chunked,
++            safety_buffering_treatment,
++            chunked,
++            observation,
+         )
+         .await;
+@@ -195,5 +206,23 @@
+ }
+ 
+-impl ResponsesStreamEvent {
++impl ResponsesStreamEvent {
++    pub(crate) fn observe_routing(&self, obs: &mut crate::routing::Observation) {
++        use crate::responses_headers::json_headers_to_http_headers;
++        let phase = match self.kind() {
++            "codex.response.metadata" => "codex.response.metadata",
++            "response.metadata" => "response.metadata",
++            "response.created" => "created",
++            "response.completed" => "completed",
++            _ => "other",
++        };
++        if let Some(headers) = self.headers.as_ref().and_then(Value::as_object) {
++            obs.sample.headers(&json_headers_to_http_headers(headers), phase);
++        }
++        if let Some(headers) = self.response.as_ref().and_then(|r| r.get("headers")).and_then(Value::as_object) {
++            obs.sample.headers(&json_headers_to_http_headers(headers), phase);
++        }
++        obs.event(self.kind(), self.response_model().as_deref(), self.response.as_ref());
++    }
++
+     pub fn kind(&self) -> &str {
+         &self.kind
+@@ -624,6 +653,7 @@
+         idle_timeout,
+         telemetry,
+-        SafetyBufferingTreatment::default(),
+-        /*chunked*/ false,
++        SafetyBufferingTreatment::default(),
++        /*chunked*/ false,
++        None,
+     )
+     .await;
+@@ -635,6 +665,7 @@
+     idle_timeout: Duration,
+     telemetry: Option<Arc<dyn SseTelemetry>>,
+-    safety_buffering_treatment: SafetyBufferingTreatment,
+-    chunked: bool,
++    safety_buffering_treatment: SafetyBufferingTreatment,
++    chunked: bool,
++    mut observation: Option<crate::routing::Observation>,
+ ) {
+     let mut stream = (&mut body).eventsource();
+@@ -692,5 +723,8 @@
+             }
+         };
+-        let safety_buffering = event.safety_buffering(&safety_buffering_treatment);
++        if let Some(obs) = &mut observation {
++            event.observe_routing(obs);
++        }
++        let safety_buffering = event.safety_buffering(&safety_buffering_treatment);
+         let metadata_events = event.metadata_events(safety_buffering);
+ 
+@@ -715,5 +749,8 @@
+         match process_responses_event(event) {
+             Ok(Some(event)) => {
+-                let is_completed = matches!(event, ResponseEvent::Completed { .. });
++                let is_completed = matches!(event, ResponseEvent::Completed { .. });
++                if is_completed && let Some(obs) = &mut observation {
++                    obs.finish();
++                }
+                 if tx_event.send(Ok(event)).await.is_err() {
+                     return;
+diff --git a/codex-rs/tui/src/startup_orchestration.rs b/codex-rs/tui/src/startup_orchestration.rs
+--- a/codex-rs/tui/src/startup_orchestration.rs
++++ b/codex-rs/tui/src/startup_orchestration.rs
+@@ -100,5 +100,11 @@
+     };
+     #[cfg(not(windows))]
+-    let elevated_warning: Option<&str> = None;
++    let elevated_warning: Option<&str> = None;
++    // Keep an unmanaged build from installing into the official daemon package tree.
++    if explicit_remote_endpoint.is_none() && !cli.cloud.enabled
++        && std::env::var_os("CODEX_FAST_SHARED_DAEMON").as_deref() != Some(std::ffi::OsStr::new("1"))
++    {
++        cli.no_daemon = true;
++    }
+     let strict_config = cli.strict_config;
+     if cli.shared.worktree {
+

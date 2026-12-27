@@ -1,0 +1,18 @@
+diff --git a/src/event/sys/windows/vt_input.rs b/src/event/sys/windows/vt_input.rs
+--- a/src/event/sys/windows/vt_input.rs
++++ b/src/event/sys/windows/vt_input.rs
+@@ -187,6 +187,13 @@
+     fn push_char(&mut self, ch: char) {
+         let mut bytes = [0; 4];
+         let encoded = ch.encode_utf8(&mut bytes).as_bytes();
++        // Inside a paste the only CSI sequence that can complete the frame
++        // ends in '~'. Keep report decoding and the final parser unchanged.
++        #[cfg(feature = "bracketed-paste")]
++        if ch != '~' && self.in_paste() {
++            self.buffer.extend_from_slice(encoded);
++            return;
++        }
+         if self.buffer.starts_with(b"\x1b[<") && (ch == 'N' || self.buffer[3..].contains(&b'N')) {
+             let recovering = self.buffer[3..].contains(&b'N');
+             let previous_len = self.buffer.len();
+

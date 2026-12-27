@@ -1,0 +1,24 @@
+diff --git a/src/event/source/windows.rs b/src/event/source/windows.rs
+--- a/src/event/source/windows.rs
++++ b/src/event/source/windows.rs
+@@ -50,10 +50,6 @@
+             && ConsoleMode::from(Handle::current_in_handle()?).mode()?
+                 & ENABLE_VIRTUAL_TERMINAL_INPUT
+                 != 0;
+-        if !vt {
+-            self.push_record(self.console.read_single_input_event()?, false);
+-            return Ok(());
+-        }
+ 
+         // Amortize Win32 calls while limiting the amount of work between
+         // timeout/waker checks. Decode the batch in its original console mode.
+@@ -74,7 +70,7 @@
+             return Err(std::io::Error::last_os_error());
+         }
+         for record in &records[..count as usize] {
+-            self.push_record(InputRecord::from(*record), true);
++            self.push_record(InputRecord::from(*record), vt);
+         }
+         Ok(())
+     }
+

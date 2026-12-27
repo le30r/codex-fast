@@ -1,0 +1,25 @@
+[package]
+name = "codex-fast"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[[bin]]
+name = "codex-fast"
+path = "launcher.rs"
+
+[dependencies]
+anyhow = "1"
+serde_json = "1"
+sha2 = "0.10"
+tar = { version = "0.4.45", default-features = false }
+flate2 = "1"
+
+[profile.release]
+strip = true
+
+[dev-dependencies]
+http = "1"
+serde = { version = "1", features = ["derive"] }
+

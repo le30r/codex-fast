@@ -231,7 +231,6 @@ fn artifact(release: &serde_json::Value, id: &str, root: &Path) -> Result<()> {
         "codex-exec-server",
         "codex-app-server",
         "codex-responses-api-proxy",
-        "bench-vt",
     ] {
         check(
             Command::new("/usr/bin/codesign")
@@ -268,7 +267,11 @@ fn update(old: &str, auto: bool) -> Result<()> {
     let release = latest(if source { "openai/codex" } else { REPO })?;
     let tag = release["tag_name"].as_str().context("tag missing")?;
     let id = if source {
-        format!("{}.1", tag.strip_prefix("rust-v").context("unstable tag")?)
+        format!(
+            "{}.{}",
+            tag.strip_prefix("rust-v").context("unstable tag")?,
+            include_str!("../.github/revision").trim()
+        )
     } else {
         tag.strip_prefix("fast-v")
             .context("invalid release")?
@@ -290,7 +293,7 @@ fn update(old: &str, auto: bool) -> Result<()> {
         if source {
             check(
                 powershell()
-                    .arg("package.ps1")
+                    .arg("../scripts/package.ps1")
                     .arg(&id)
                     .arg(&stage)
                     .arg(if auto { "2" } else { "4" }),
@@ -312,12 +315,17 @@ fn schedule(op: &str) -> Result<()> {
     #[cfg(windows)]
     {
         let path = env::current_dir()?.join("task.ps1");
-        fs::write(&path, include_str!("task.ps1"))?;
+        fs::write(&path, include_str!("../scripts/task.ps1"))?;
         check(powershell().arg(path).arg(op))
     }
     #[cfg(unix)]
     {
-        check(Command::new("/bin/bash").args(["-c", include_str!("task.sh"), "codex-fast", op]))
+        check(Command::new("/bin/bash").args([
+            "-c",
+            include_str!("../scripts/task.sh"),
+            "codex-fast",
+            op,
+        ]))
     }
 }
 fn manage(op: &str) -> Result<()> {
@@ -326,7 +334,9 @@ fn manage(op: &str) -> Result<()> {
     if matches!(op, "rollback" | "update" | "--fast-auto") {
         let file = File::options()
             .create(true)
-            .append(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
             .open("update.lock")?;
         file.try_lock().context("update already running")?;
         lock = Some(file);
@@ -478,4 +488,5 @@ mod tests {
 }
 
 #[cfg(test)]
+#[path = "../patches/common/routing.rs"]
 mod routing;

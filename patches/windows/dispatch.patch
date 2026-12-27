@@ -1,0 +1,74 @@
+diff --git a/codex-rs/tui/src/tui/event_stream.rs b/codex-rs/tui/src/tui/event_stream.rs
+--- a/codex-rs/tui/src/tui/event_stream.rs
++++ b/codex-rs/tui/src/tui/event_stream.rs
+@@ -570,5 +570,30 @@
+     }
+ 
+-    /// Poll the draw broadcast stream for the next draw event. Draw events are used to trigger a redraw of the TUI.
++    /// Poll a single immediately ready plain character during a recognized
++    /// paste burst. Keep every other event in the broker's existing lookahead.
++    #[cfg(windows)]
++    pub(crate) fn ready_burst_char(&mut self, cx: &mut Context<'_>) -> Option<TuiEvent> {
++        use crossterm::event::{KeyCode, KeyEventKind};
++        let mut state = self.broker.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
++        if state.drain_failed || !state.pending_input.is_empty() {
++            return None;
++        }
++        let (events, next) = state.active()?;
++        if next.is_pending() {
++            *next = Pin::new(events).poll_next(cx);
++        }
++        if let Poll::Ready(Some(Ok(Event::Key(key)))) = next
++            && key.kind == KeyEventKind::Press
++            && key.modifiers.is_empty()
++            && matches!(key.code, KeyCode::Char(ch) if !ch.is_control())
++        {
++            let key = *key;
++            *next = Poll::Pending;
++            return Some(TuiEvent::Key(key));
++        }
++        None
++    }
++
++    /// Poll the draw broadcast stream for the next draw event. Draw events are used to trigger a redraw of the TUI.
+     pub fn poll_draw_event(&mut self, cx: &mut Context<'_>) -> Poll<Option<TuiEvent>> {
+         match Pin::new(&mut self.draw_stream).poll_next(cx) {
+diff --git a/codex-rs/tui/src/app/startup.rs b/codex-rs/tui/src/app/startup.rs
+--- a/codex-rs/tui/src/app/startup.rs
++++ b/codex-rs/tui/src/app/startup.rs
+@@ -2229,5 +2229,33 @@
+                             }
+                             // Keep terminal dispatch off the stack shared with side-thread transitions.
+-                            match Box::pin(app.handle_tui_event(tui, backends.session_at_mut(displayed_session), event)).await {
++                            let result = Box::pin(app.handle_tui_event(tui, backends.session_at_mut(displayed_session), event)).await;
++                            #[cfg(windows)]
++                            let result = {
++                                let mut result = result;
++                                // Amortize select-loop maintenance only inside an active, unframed
++                                // burst. Keep normal key dispatch, UI guards and bounded fairness.
++                                if is_input && !draw_only && !crate::tui::framed_paste_enabled() {
++                                    for _ in 1..32 {
++                                        if !matches!(result, Ok(AppRunControl::Continue))
++                                            || !app.chat_widget.is_in_paste_burst()
++                                            || app.overlay.is_some()
++                                            || !app.chat_widget.no_modal_or_popup_active()
++                                            || app.startup_protected_input_boundary
++                                            || app.startup_pending_protected_request
++                                            || app.chat_widget.has_pending_protected_request()
++                                            || !app_event_rx.is_empty()
++                                            || app.has_queued_thread_events()
++                                        {
++                                            break;
++                                        }
++                                        let Some(key) = std::future::poll_fn(|cx| {
++                                            std::task::Poll::Ready(tui_events.ready_burst_char(cx))
++                                        }).await else { break };
++                                        result = Box::pin(app.handle_tui_event(tui, backends.session_at_mut(displayed_session), key)).await;
++                                    }
++                                }
++                                result
++                            };
++                            match result {
+                                 Ok(control) => control,
+                                 Err(err) if app.recover_transport_error(&err) => AppRunControl::Continue,
+

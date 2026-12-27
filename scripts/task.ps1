@@ -4,7 +4,9 @@ $me=[Security.Principal.WindowsIdentity]::GetCurrent()
 $name="CodexFast-$($me.User.Value)"
 if($Action -eq 'auto-on'){
     $exe=Join-Path $PSScriptRoot 'bin\codex-fast.exe'
-    $act=New-ScheduledTaskAction -Execute $exe -Argument '--fast-auto' -WorkingDirectory $PSScriptRoot
+    $shell="$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+    $arguments='-WindowStyle Hidden -NonInteractive -NoProfile -Command "& .\bin\codex-fast.exe --fast-auto; exit $LASTEXITCODE"'
+    $act=New-ScheduledTaskAction -Execute $shell -Argument $arguments -WorkingDirectory $PSScriptRoot
     $when=New-ScheduledTaskTrigger -Daily -At '04:20'
     $principal=New-ScheduledTaskPrincipal -UserId $me.Name -LogonType Interactive -RunLevel Limited
     $opts=New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 5) -Priority 7 -DontStopIfGoingOnBatteries

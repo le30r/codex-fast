@@ -1,6 +1,6 @@
 param([switch]$Local,[switch]$Uninstall,[switch]$NoSchedule,[string]$Root="$env:LOCALAPPDATA\Programs\codex-fast")
 $ErrorActionPreference='Stop'
-if($Local){$Root=$PSScriptRoot}
+if($Local){$repo=Split-Path $PSScriptRoot; $Root=Join-Path $repo .local}
 $Root=[IO.Path]::GetFullPath($Root)
 $bin=Join-Path $Root bin
 $exe=Join-Path $bin codex-fast.exe
@@ -18,7 +18,7 @@ if($Uninstall){
 New-Item $bin -ItemType Directory -Force | Out-Null
 if($Local){
     $env:PATH="$HOME\.cargo\bin;$env:PATH"
-    cargo build --manifest-path "$Root/Cargo.toml" --locked --release --target-dir "$Root/launcher-target"
+    cargo build --manifest-path "$repo/Cargo.toml" --locked --release --target-dir "$Root/launcher-target"
     if($LASTEXITCODE){throw 'launcher build failed'}
     Copy-Item "$Root/launcher-target/release/codex-fast.exe" $exe -Force
     New-Item "$Root/source-mode" -ItemType File -Force | Out-Null
@@ -37,4 +37,3 @@ if($bin -notin ($old -split ';')){[Environment]::SetEnvironmentVariable('Path',"
 $env:PATH+=";$bin"
 if(!$NoSchedule){& $exe auto-on;if($LASTEXITCODE){throw 'Scheduler failed'}}
 & $exe doctor
-

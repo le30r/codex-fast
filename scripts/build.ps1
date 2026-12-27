@@ -1,6 +1,6 @@
 param([int]$Jobs=4,[switch]$Patched,[string]$SourceRoot=$PSScriptRoot)
 $ErrorActionPreference='Stop'
-$root=$PSScriptRoot
+$root=Join-Path (Split-Path $PSScriptRoot) .local
 Set-Location "$SourceRoot/upstream/codex-rs"
 $mac=$IsMacOS -eq $true
 $env:PATH=(Join-Path $HOME '.cargo/bin')+[IO.Path]::PathSeparator+$env:PATH

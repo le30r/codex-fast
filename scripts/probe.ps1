@@ -1,13 +1,14 @@
 param($Rust='1.99.1',$SourceRoot=$PSScriptRoot)
 $ErrorActionPreference='Stop'
+$repo=Split-Path $PSScriptRoot
 Set-Location $SourceRoot
 $env:PATH="$HOME\.cargo\bin;$env:PATH"
-$env:CARGO_HOME="$PSScriptRoot\probe-cache"
-$env:CARGO_TARGET_DIR="$PSScriptRoot\probe-target"
+$env:CARGO_HOME="$repo\.local\probe-cache"
+$env:CARGO_TARGET_DIR="$repo\.local\probe-target"
 foreach($kind in 'baseline','patched'){
     $dir="probe-$kind"
     New-Item $dir -ItemType Directory -Force | Out-Null
-    Copy-Item "$PSScriptRoot/bench.rs" $dir
+    Copy-Item "$repo/tests/bench.rs" $dir
     @"
 [package]
 name = "bench-$kind"

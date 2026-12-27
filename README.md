@@ -1,58 +1,63 @@
 # codex-fast
 
-Независимая сборка OpenAI Codex CLI для Windows x86_64 и macOS ARM64. Неофициальный проект. Команда `codex` и её обновления остаются отдельными. Используются обычные CODEX_HOME, авторизация, настройки, MCP, skills, история и sandbox. Менеджер не меняет запросы или права Codex.
+An independent build of [OpenAI Codex CLI](https://github.com/openai/codex) for **Windows x64** and **Apple Silicon**. Run it alongside `codex`. The two commands have separate installers and update channels. They share normal Codex settings, login, history, MCP servers, skills and sandbox policy.
 
-## Установка
+- **Windows paste** reads up to 1,024 console records at once on the native fallback path. The framed input parser skips redundant parsing inside a paste.
+- **Passive diagnostics** add `/routing` and a conditional status line warning. No extra inference requests are made.
+- **Updates** stage a complete release before switching the active version. Open sessions keep their original binaries.
 
-Скачайте и просмотрите установщик из доверенного коммита. Запускайте от обычного пользователя. Готовые [релизы](https://github.com/le30r/codex-fast/releases) содержат лаунчер, архивы, SHA256SUMS и сведения о патчах. До первого успешного релиза используйте локальную сборку.
+This is a community project. OpenAI does not publish or sign these builds.
 
-Windows PowerShell
+## Install
+
+Download the installer for your platform from [scripts](scripts) and review it first. Use a regular user account. The installer fetches the latest [release](https://github.com/le30r/codex-fast/releases), checks GitHub's SHA-256 asset digests and registers a daily update check at 04:20 local time. If no release is available yet, [build locally](docs/build.md).
+
+**Windows** · PowerShell
 
 ```powershell
 .\install.ps1
-codex-fast doctor
 ```
 
-macOS Apple Silicon с Python 3 и инструментами Xcode
+Open a new terminal so it picks up the user PATH.
+
+**macOS** · Apple Silicon, Python 3 and Command Line Tools
 
 ```bash
 bash install.sh
 export PATH="$HOME/.local/bin:$PATH"
-codex-fast doctor
 ```
 
-Откройте новый терминал после изменения PATH. В Herdr укажите команду codex-fast. Проверяйте происхождение загрузок. Лаунчер и архив сверяются с SHA-256 GitHub API. Доверие зависит от GitHub и владельцев репозитория. Это не независимая подпись. Authenticode и Developer ID не настроены. На macOS проверяется локальная подпись Mach-O. При блокировке Gatekeeper используйте сборку из исходников, не снимайте карантин.
+Add the export to your shell profile if needed. Use `-NoSchedule` on Windows or `--no-schedule` on macOS to skip automatic updates.
 
-## Управление
+Windows binaries do not have an Authenticode signature. macOS builds use ad hoc signing and are not notarized. Keep Gatekeeper enabled. Build from source if local policy blocks a download. Checksums depend on the integrity of the GitHub account and release infrastructure.
 
-| Команда | Действие |
+## Use
+
+```sh
+codex-fast
+codex-fast resume
+codex-fast exec "Summarize this project"
+```
+
+Use the same command in Herdr. The launcher preserves the working directory, arguments, inherited environment and exit code. Local interactive sessions use Codex's embedded server to keep the official shared daemon independent. Explicit `--remote` connections still work. Set `CODEX_FAST_SHARED_DAEMON=1` to restore upstream's server selection.
+
+| Command | Purpose |
 | --- | --- |
-| codex-fast | Запуск текущей версии без проверки сети |
-| codex-fast update | Проверка стабильного выпуска и переключение после тестов |
-| codex-fast status | Активная и предыдущая версии, патчи и расписание |
-| codex-fast rollback | Переключение двух версий. Автообновление пропустит откаченный выпуск |
-| codex-fast doctor | Проверка бинарников, окружения и CLI |
-| codex-fast bench | Windows — медиана пяти чтений Win32, macOS — задержка до маркера в PTY |
-| codex-fast auto-on / auto-off | Включить или отключить ежедневную проверку в 04:20 |
+| `codex-fast status` | Show active and previous builds, patches and schedule |
+| `codex-fast update` | Check for a newer stable build and install it |
+| `codex-fast rollback` | Switch back and hold the reverted release for automatic checks |
+| `codex-fast doctor` | Verify executables and report available tools |
+| `codex-fast bench` | Test Windows console input or time a macOS PTY paste |
+| `codex-fast auto-off` / `auto-on` | Remove or register the daily check |
 
-Перехватываются отдельные команды без аргументов. `codex-fast --upstream update` и `codex-fast --upstream doctor` вызывают штатные команды. Через тот же префикс передавайте любой совпадающий промпт. Штатный update может менять официальную установку. Для codex-fast используйте собственный update.
+Only exact management commands without arguments are intercepted. Use `codex-fast --upstream doctor` to reach the original subcommand or pass a matching one-word prompt. The upstream `update` command may operate on the official installation.
 
-Установка по умолчанию в %LOCALAPPDATA%\Programs\codex-fast или ~/.local/share/codex-fast. Файлы active, versions, logs и update.lock принадлежат менеджеру. Обновление не заменяет работающие exe. При сбое изучите последний logs/update-*.log. Повторите update вручную. При повреждении active после остановки обновлений восстановите файл из имён проверенных каталогов versions, по одной версии на строку, активная первой. Лаунчер обновляется повторным запуском установщика.
+## Troubleshooting
 
-Для удаления закройте сессии, запустите `.\install.ps1 -Uninstall` или `bash install.sh --uninstall`. Для установки из исходников добавьте -Local либо укажите --local перед --uninstall. Исходный репозиторий в этом случае сохранится, его можно удалить отдельно. Пользовательские данные Codex остаются.
+- [Installation paths, recovery and removal](docs/operations.md)
+- [How the routing heuristic works and what it cannot establish](docs/routing.md)
+- [Local builds, benchmarks and GitHub Actions](docs/build.md)
 
-## Диагностика
+## License
 
-`/routing` показывает до 12 недавних наблюдений в текущем процессе. Сохраняются только классы значений в памяти. Проверяется gpt-6.3-astra. Метка 🔴 Luna suspected означает явную метку gpt-5.6-luna в метаданных или два последовательных ответа с меткой Astra без обоих заголовков после двух с enabled=true и faster-model в том же транспорте. Простое отсутствие данных, смена транспорта или отдельный handshake не инициируют предупреждение. Используются заголовки HTTP/SSE и события WebSocket, объединяемые до завершения ответа. При внешнем app-server или отдельном daemon данные могут быть недоступны. У расширения с собственным footer приоритет над штатной строкой.
-
-Это эвристика. SafetyBufferingTreatment отвечает за параметры повтора. Заголовки не удостоверяют модель. Их наличие зависит от сервиса, экспериментов, посредников и транспорта. Не вводятся активные пробы или изменения запроса.
-
-Поддерживаются версии семейств Astra и Luna. Для локального запуска выбран встроенный API-клиент, чтобы не изменять установку общего daemon. Явный --remote сохраняется. CODEX_FAST_SHARED_DAEMON=1 возвращает штатный выбор сервера. Для обмена между процессами патченного клиента используются локальные файлы в %LOCALAPPDATA%/codex-fast или ~/Library/Caches/codex-fast с хешем ID потока. Наблюдения старше суток игнорируются. Сводка соседних сессий справочная. Данные не содержат промптов, токенов авторизации или полных заголовков. Для очистки удалите каталоги routing-v2-* в этом кеше.
-
-## Локальная сборка и CI
-
-Нужны Git, curl, CMake, rustup, Windows MSVC Build Tools с SDK или Apple Command Line Tools и PowerShell 7 на Mac. Установите Rust 1.99.1 либо более новый стабильный компилятор лаунчера. Из клона запустите `.\install.ps1 -Local` или `bash install.sh --local`. Для отключения расписания при установке добавьте -NoSchedule либо --no-schedule. В локальном режиме source-mode обновления собираются из официального rust-vX.Y.Z. Выделите минимум 18 ГиБ диска. Компиляция крупных crates может занимать много ОЗУ даже с двумя заданиями.
-
-Сборка использует проверенные манифесты V8, точную ревизию crossterm, Cargo release без LTO, общий target и отдельные исходники. Конфликт патча останавливает выпуск. Неизвестную альтернативную реализацию нужно проверить вручную. Для сравнения ввода bench.rs подаёт одни и те же события в приватные очереди двух версий crossterm. Это не тест скорости интерфейса. screen.rs предназначен для отдельного тестового терминала с пустым окружением Codex.
-
-Workflow запускается ежедневно, по push в master и вручную. Номер из revision повышайте для повторного выпуска с той же версией Codex. Публикация возможна только после обеих нативных сборок. См. THIRD_PARTY.md и NOTICE.
+[Apache-2.0](LICENSE). See [NOTICE](NOTICE) and [third-party notices](docs/THIRD_PARTY.md).

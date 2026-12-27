@@ -3,7 +3,7 @@ set -euo pipefail
 [[ "$(uname -sm)" == "Darwin arm64" && $(id -u) != 0 ]] || exit 1
 root="$HOME/.local/share/codex-fast"
 mode=release
-if [[ "${1:-}" == "--local" ]]; then root="$(cd "$(dirname "$0")" && pwd)"; mode=local; shift; fi
+if [[ "${1:-}" == "--local" ]]; then root="$(cd "$(dirname "$0")/.." && pwd)/.local"; mode=local; shift; fi
 exe="$root/bin/codex-fast"
 link="$HOME/.local/bin/codex-fast"
 if [[ "${1:-}" == "--uninstall" ]]; then
@@ -14,7 +14,7 @@ if [[ "${1:-}" == "--uninstall" ]]; then
 fi
 mkdir -p "$root/bin" "$HOME/.local/bin"
 if [[ "$mode" == local ]]; then
-  cargo build --manifest-path "$root/Cargo.toml" --release --locked --target-dir "$root/launcher-target"
+  cargo build --manifest-path "$root/../Cargo.toml" --release --locked --target-dir "$root/launcher-target"
   cp "$root/launcher-target/release/codex-fast" "$exe"
   touch "$root/source-mode"
 else
@@ -39,4 +39,3 @@ if [[ "$(readlink "$link")" != "$exe" ]]; then echo "Existing command $link" >&2
 if [[ "${1:-}" != "--no-schedule" ]]; then "$exe" auto-on; fi
 "$exe" doctor
 echo 'If needed add export PATH="$HOME/.local/bin:$PATH" to your shell profile.'
-

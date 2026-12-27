@@ -11,16 +11,19 @@ concurrency:
   cancel-in-progress: false
 permissions:
   contents: read
+  actions: read
 jobs:
   discover:
     runs-on: ubuntu-latest
     outputs:
       id: ${{ steps.latest.outputs.id }}
       reuse: ${{ steps.latest.outputs.reuse }}
+      windows: ${{ steps.latest.outputs.windows }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
+          fetch-depth: 2
       - id: latest
         shell: bash
         env:
@@ -32,6 +35,22 @@ jobs:
           rev=$(cat .github/revision)
           [[ $tag =~ ^rust-v[0-9]+\.[0-9]+\.[0-9]+$ && $rev =~ ^[0-9]+$ ]]
           id="${tag#rust-v}.$rev"
+          # A Mac-only probe fix can reuse a validated Windows bundle from the
+          # same release and the immediate parent push on this repository.
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/master ]] &&
+             git rev-parse --verify HEAD^ >/dev/null 2>&1 &&
+             git diff --quiet HEAD^ HEAD -- . ':(exclude)tests/bench-vt' ':(exclude).github/workflows/release.yml' ':(exclude)**.md'; then
+            parent=$(git rev-parse HEAD^)
+            previous=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs?event=push&branch=master&head_sha=$parent" --jq '.workflow_runs[0].id // empty')
+            if [[ "$previous" =~ ^[0-9]+$ ]]; then
+              asset=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$previous/artifacts" --jq '.artifacts[] | select(.name=="x86_64-pc-windows-msvc" and .expired==false) | [.id,.digest] | @tsv')
+              if [[ -n "$asset" ]]; then
+                read -r artifact digest <<< "$asset"
+                [[ "$artifact" =~ ^[0-9]+$ && "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+                echo "windows=$artifact" >> "$GITHUB_OUTPUT"
+              fi
+            fi
+          fi
           # Reuse the previous Mac package only when the common inputs match.
           prior="fast-v${tag#rust-v}.$((rev-1))"
           if [[ $rev -gt 1 && "$GITHUB_EVENT_NAME" != workflow_dispatch ]] && gh release view "$prior" >/dev/null 2>&1; then
@@ -99,7 +118,31 @@ jobs:
           tar -xf $asset -C $stage
           if ($LASTEXITCODE) {throw 'extract'}
           $env:ID | Set-Content "$stage/version" -Encoding ASCII
-      - if: ${{ !needs.discover.outputs.reuse || matrix.arch != 'aarch64-apple-darwin' }}
+      - name: Restore previously tested Windows payload
+        if: needs.discover.outputs.windows && matrix.arch == 'x86_64-pc-windows-msvc'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT: ${{ needs.discover.outputs.windows }}
+        run: |
+          $uri="https://api.github.com/repos/$env:GITHUB_REPOSITORY/actions/artifacts/$env:ARTIFACT"
+          $headers=@{Authorization="Bearer $env:GH_TOKEN"}
+          $info=Invoke-RestMethod $uri -Headers $headers
+          Invoke-WebRequest "$uri/zip" -Headers $headers -OutFile win.zip
+          if ("sha256:$((Get-FileHash win.zip).Hash)" -ne $info.digest) {throw 'archive checksum'}
+          Expand-Archive win.zip restored
+          $stage="$PWD/versions/$env:ID"
+          New-Item $stage -ItemType Directory -Force
+          tar -xf "restored/codex-fast-$env:ARCH.tar.gz" -C $stage
+          if ($LASTEXITCODE -or (Get-Content "$stage/version" -Raw).Trim() -ne $env:ID) {throw 'archive version'}
+      - name: Restore Apple Silicon package before testing
+        id: mac-package
+        if: matrix.os == 'macos-15' && !needs.discover.outputs.reuse && github.event_name != 'workflow_dispatch'
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: versions/${{ env.ID }}
+          key: mac-stage-${{ env.ID }}-${{ hashFiles('patches/common/**','scripts/build.ps1','scripts/package.ps1') }}
+      - if: ${{ steps.mac-package.outputs.cache-hit != 'true' && !(needs.discover.outputs.windows && matrix.arch == 'x86_64-pc-windows-msvc') && !(needs.discover.outputs.reuse && matrix.arch == 'aarch64-apple-darwin') }}
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
         with:
           path: |
@@ -112,7 +155,8 @@ jobs:
             .local/probe-cache
           key: fast-v1-${{ matrix.arch }}-${{ needs.discover.outputs.id }}-${{ hashFiles('patches/**','scripts/build.ps1') }}
           restore-keys: fast-v1-${{ matrix.arch }}-
-      - shell: pwsh
+      - name: Build native CLI and verify package
+        shell: pwsh
         run: |
           rustup toolchain install 1.99.1 --profile minimal
           if ($LASTEXITCODE) {throw 'compiler'}
@@ -143,8 +187,28 @@ jobs:
           if ($lockTest -notmatch 'no previous release') {throw "lock error: $lockTest"}
           & "./bin/$launcher" --version
           if($LASTEXITCODE){throw 'launcher smoke'}
+      - name: Keep compiled Mac package for probe retries
+        if: matrix.os == 'macos-15' && steps.mac-package.outputs.cache-primary-key && steps.mac-package.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: versions/${{ env.ID }}
+          key: ${{ steps.mac-package.outputs.cache-primary-key }}
+      - name: Test terminal input
+        timeout-minutes: 4
+        shell: pwsh
+        run: |
+          $launcher=if($IsWindows){'codex-fast.exe'}else{'codex-fast'}
+          if ($IsMacOS) {
+            Copy-Item tests/bench-vt "versions/$env:ID/bench-vt" -Force
+            chmod +x "versions/$env:ID/bench-vt"
+            if ($LASTEXITCODE) {throw 'Mac probe permissions'}
+          }
           & "./bin/$launcher" bench
           if($LASTEXITCODE){throw 'benchmark'}
+      - name: Archive tested binaries
+        shell: pwsh
+        run: |
+          $stage="$PWD/versions/$env:ID"
           Copy-Item "$stage/patches.txt" "dist/patches-$env:ARCH.txt"
           $files=(Get-ChildItem $stage -File).Name
           tar -czf "dist/codex-fast-$env:ARCH.tar.gz" -C $stage @files
@@ -171,6 +235,16 @@ jobs:
           ID: ${{ needs.discover.outputs.id }}
         run: |
           set -euo pipefail
+          if [[ $(gh api "repos/$GITHUB_REPOSITORY/commits/master" --jq .sha) != "$GITHUB_SHA" ]]; then
+            echo "Branch moved during build, checking for release input changes"
+            gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...master" --jq '.files[].filename' > changed
+            if grep -qvE '\.md          sha256sum * > SHA256SUMS
+          { echo "Upstream OpenAI Codex rust-v${ID%.*}"; echo; cat patches-*.txt; echo; echo "Unsigned Windows build. macOS uses linker ad-hoc signatures, without notarization."; } > ../notes
+          if ! gh release view "fast-v$ID" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "fast-v$ID" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "codex-fast $ID" --notes-file ../notes ./*
+          fi
+ changed; then echo "Superseded by newer release inputs"; exit 0; fi
+          fi
           cd dist
           sha256sum * > SHA256SUMS
           { echo "Upstream OpenAI Codex rust-v${ID%.*}"; echo; cat patches-*.txt; echo; echo "Unsigned Windows build. macOS uses linker ad-hoc signatures, without notarization."; } > ../notes

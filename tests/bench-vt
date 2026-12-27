@@ -1,7 +1,14 @@
 #!/usr/bin/env python3
 """Measure Codex's PTY output, never submit a prompt."""
-import fcntl, os, pty, select, struct, subprocess, tempfile, termios, time
+import fcntl, os, pty, select, struct, subprocess, sys, tempfile, termios, time
 from pathlib import Path
+# Bound process startup and cleanup too, even if a platform call stalls.
+if __name__ == "__main__" and sys.argv[1:] != ["--worker"]:
+    try:
+        sys.exit(subprocess.run([sys.executable, __file__, "--worker"], timeout=75).returncode)
+    except subprocess.TimeoutExpired:
+        sys.exit("PTY probe exceeded 75 seconds")
+
 with tempfile.TemporaryDirectory() as home:
     work = Path(home, "empty")
     work.mkdir()
@@ -18,37 +25,52 @@ trust_level="trusted"
 """)
     master, slave = pty.openpty()
     fcntl.ioctl(slave,termios.TIOCSWINSZ,struct.pack("HHHH",42,140,0,0))
-    # Give crossterm its own controlling terminal. Never attach to a parent client.
-    def child_terminal():
-        os.setsid()
-        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
     clean = {k:v for k,v in os.environ.items()
              if not k.startswith(("HC_", "HERDR_", "CODEX_"))}
-    proc = subprocess.Popen([str(Path(__file__).resolve().with_name("codex")), "--no-daemon", "--no-alt-screen"],
+    os.set_blocking(master, False)
+    print("Starting isolated Codex PTY", flush=True)
+    proc = subprocess.Popen([str(Path(__file__).resolve().with_name("codex")), "--no-alt-screen"],
         cwd=work,env=dict(clean,CODEX_HOME=home,TERM="xterm-256color"),
-        stdin=slave,stdout=slave,stderr=slave,preexec_fn=child_terminal)
-    def wait_for(marker):
+        stdin=slave,stdout=slave,stderr=slave,start_new_session=True)
+    os.close(slave)
+
+    def transfer(marker, data=b""):
+        pending = memoryview(data)
         out = b""
-        end = time.monotonic()+25
-        while time.monotonic()<end:
-            if select.select([master],[],[],0.1)[0]:
-                data=os.read(master,65536)
-                if b"\x1b[6n" in data: os.write(master,b"\x1b[1;1R")
-                out=(out+data)[-100000:]
-                if marker in out: return
-            if proc.poll() is not None: break
-        raise RuntimeError("PTY marker missing")
+        end = time.monotonic() + 25
+        while time.monotonic() < end and proc.poll() is None:
+            readable, writable, _ = select.select([master], [master] if pending else [], [], 0.1)
+            if writable:
+                try:
+                    pending = pending[os.write(master, pending[:1024]):]
+                except BlockingIOError:
+                    pass
+            if readable:
+                try:
+                    part = os.read(master, 65536)
+                except BlockingIOError:
+                    continue
+                if not part:
+                    break
+                if b"\x1b[6n" in part:
+                    pending = memoryview(bytes(pending) + b"\x1b[1;1R")
+                out = (out + part)[-100000:]
+                if marker in out and not pending:
+                    return
+        raise RuntimeError(f"PTY marker {marker!r} missing, {len(pending)} bytes unsent")
+
     try:
-        wait_for(b"shortcuts")
+        transfer(b"shortcuts")
+        print("PTY ready, sending bracketed paste", flush=True)
         s="abc Привет 世界 😀\n"*1024
         start=time.monotonic()
-        payload=memoryview(b"\x1b[200~"+s.encode()+b"\x1b[201~")
-        while payload: payload=payload[os.write(master,payload):]
-        wait_for(f"Pasted Content {len(s)} chars".encode())
-        print("PTY to placeholder, ms",round(1000*(time.monotonic()-start),1))
+        transfer(f"Pasted Content {len(s)} chars".encode(), b"\x1b[200~"+s.encode()+b"\x1b[201~")
+        print("PTY to placeholder, ms",round(1000*(time.monotonic()-start),1),flush=True)
     finally:
-        proc.terminate()
-        try: proc.wait(timeout=3)
-        except subprocess.TimeoutExpired: proc.kill();proc.wait()
         os.close(master)
-        os.close(slave)
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=3)

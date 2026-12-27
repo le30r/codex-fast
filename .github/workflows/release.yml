@@ -68,6 +68,8 @@ jobs:
           persist-credentials: false
       - if: steps.latest.outputs.id
         run: |
+          node --check tests/bench-herdr.cjs
+          node --check tests/send-herdr.cjs
           python3 -m py_compile tests/bench-vt
           bash -n scripts/install.sh
           bash -n scripts/task.sh
@@ -223,6 +225,10 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          sparse-checkout: docs/releases
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
         with:
           path: dist
@@ -239,7 +245,19 @@ jobs:
           fi
           cd dist
           sha256sum * > SHA256SUMS
-          { echo "Upstream OpenAI Codex rust-v${ID%.*}"; echo; cat patches-*.txt; echo; echo "Unsigned Windows build. macOS uses linker ad-hoc signatures, without notarization."; } > ../notes
+          {
+            if [[ -f "../docs/releases/$ID.md" ]]; then
+              cat "../docs/releases/$ID.md"
+              echo
+            fi
+            echo "Upstream OpenAI Codex rust-v${ID%.*}"
+            echo
+            echo '```text'
+            cat patches-*.txt
+            echo '```'
+            echo
+            echo "Unsigned Windows build. macOS uses ad hoc signatures, without notarization."
+          } > ../notes
           if ! gh release view "fast-v$ID" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release create "fast-v$ID" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "codex-fast $ID" --notes-file ../notes ./*
           fi

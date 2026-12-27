@@ -1,4 +1,4 @@
-// Run only as the sole process in a fresh terminal. No Enter, clipboard or user profile.
+// Use only in a fresh test terminal. Only the standalone probe injects input.
 use std::{
     env,
     fs::{self, OpenOptions},
@@ -64,14 +64,27 @@ fn main() {
             assert_ne!(AllocConsole(), 0);
         }
     }
-    if unsafe { GetConsoleProcessList([0; 4].as_mut_ptr(), 4) } != 1 {
+    let port = a.get(5).map(|p| p.parse::<u16>().unwrap()).unwrap_or(9);
+    let herdr = matches!(a[3].as_str(), "herdr-native" | "herdr-auto");
+    // Core's Windows template keeps sh attached. Only the isolated mock test may
+    // have that second process. It never uses WriteConsoleInputW.
+    let send = herdr && port != 9 && env::var("HC_SESSION").is_ok_and(|s| s.starts_with("send-"));
+    let count = unsafe { GetConsoleProcessList([0; 4].as_mut_ptr(), 4) };
+    if count != 1 && !(send && count == 2) {
         fs::write(dest, "shared console").unwrap();
         return;
     }
     let open = |p: &str| OpenOptions::new().read(true).write(true).open(p).unwrap();
     let input = open("CONIN$");
     let output = open("CONOUT$");
-    let home = env::temp_dir().join(format!("codex-fast-ui-{}", std::process::id()));
+    let home = env::temp_dir().join(format!(
+        "codex-fast-ui-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
     fs::create_dir(&home).unwrap();
     let work = home.join("empty");
     fs::create_dir(&work).unwrap();
@@ -83,7 +96,7 @@ model="local-test"
 check_for_update_on_startup=false
 [model_providers.localtest]
 name="localtest"
-base_url="http://127.0.0.1:9/v1"
+base_url="http://127.0.0.1:{port}/v1"
 wire_api="responses"
 requires_openai_auth=false
 [projects.'{}']
@@ -100,22 +113,48 @@ trust_level="trusted"
             cmd.env_remove(name);
         }
     }
+    if herdr {
+        // Keep only this newly created terminal's identity for mode negotiation.
+        cmd.env("HC_TERMINAL_ID", env::var("HC_TERMINAL_ID").unwrap());
+        if a[3] == "herdr-native" {
+            cmd.env("CODEX_FAST_INPUT", "native");
+        }
+    }
+    cmd.arg("--no-daemon");
+    if !herdr || a.get(4).map(String::as_str) != Some("default") {
+        cmd.arg("--no-alt-screen");
+    }
     let mut cli = cmd
         .current_dir(&work)
         .env("CODEX_HOME", &home)
-        .args(["--no-daemon", "--no-alt-screen"])
         .stdin(open("CONIN$"))
         .stdout(open("CONOUT$"))
         .stderr(open("CONOUT$"))
         .spawn()
         .unwrap();
     let read = || screen(output.as_raw_handle());
-    sleep(Duration::from_secs(5));
+    sleep(Duration::from_secs(if send { 3 } else { 5 }));
     let mut mode = 0;
     unsafe {
         GetConsoleMode(input.as_raw_handle(), &mut mode);
     }
     let vt = mode & 512 != 0;
+    if herdr {
+        // The external test supplies input through Herdr and owns the stop file.
+        fs::write(dest, format!("ready mode={mode} vt={vt}")).unwrap();
+        let done = std::path::PathBuf::from(format!("{dest}.done"));
+        let start = Instant::now();
+        let limit = if send { 600 } else { 90 };
+        while start.elapsed().as_secs() < limit
+            && !done.exists()
+            && cli.try_wait().unwrap().is_none()
+        {
+            sleep(Duration::from_millis(50));
+        }
+        let _ = cli.kill();
+        let _ = cli.wait();
+        return;
+    }
     let mut report = format!("mode={mode} vt={vt} ");
     if cli.try_wait().unwrap().is_none() {
         let inject = |s: &str| {

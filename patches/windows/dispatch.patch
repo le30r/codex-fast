@@ -72,3 +72,147 @@ diff --git a/codex-rs/tui/src/app/startup.rs b/codex-rs/tui/src/app/startup.rs
                                  Ok(control) => control,
                                  Err(err) if app.recover_transport_error(&err) => AppRunControl::Continue,
 
+diff --git a/codex-rs/tui/src/bottom_pane/mod.rs b/codex-rs/tui/src/bottom_pane/mod.rs
+index 8d5fcd8..26f22f9 100644
+--- a/codex-rs/tui/src/bottom_pane/mod.rs
++++ b/codex-rs/tui/src/bottom_pane/mod.rs
+@@ -1249,9 +1249,8 @@ impl BottomPane {
+                 self.request_redraw();
+             }
+         } else {
+-            let needs_redraw = self.composer.handle_paste(pasted);
+-            if needs_redraw {
+-                self.request_redraw();
++            if self.composer.handle_paste(pasted) {
++                self.frame_requester.schedule_paste_frame();
+             }
+         }
+     }
+diff --git a/codex-rs/tui/src/tui/frame_requester.rs b/codex-rs/tui/src/tui/frame_requester.rs
+index 8e136e5..d8cae10 100644
+--- a/codex-rs/tui/src/tui/frame_requester.rs
++++ b/codex-rs/tui/src/tui/frame_requester.rs
+@@ -12,6 +12,9 @@
+ //! [“Actors with Tokio”](https://ryhl.io/blog/actors-with-tokio/), with a
+ //! dedicated scheduler task and lightweight request handles.
+
++use std::sync::Arc;
++use std::sync::atomic::AtomicBool;
++use std::sync::atomic::Ordering;
+ use std::time::Duration;
+ use std::time::Instant;
+
+@@ -35,6 +38,7 @@ fn frame_now() -> Instant {
+ #[derive(Clone, Debug)]
+ pub struct FrameRequester {
+     frame_schedule_tx: mpsc::UnboundedSender<Instant>,
++    paste_pending: Arc<AtomicBool>,
+ }
+
+ impl FrameRequester {
+@@ -44,9 +48,11 @@ impl FrameRequester {
+     pub fn new(draw_tx: broadcast::Sender<()>) -> Self {
+         let (tx, rx) = mpsc::unbounded_channel();
+         let scheduler = FrameScheduler::new(rx, draw_tx);
++        let paste_pending = scheduler.paste_pending.clone();
+         tokio::spawn(scheduler.run());
+         Self {
+             frame_schedule_tx: tx,
++            paste_pending,
+         }
+     }
+
+@@ -55,6 +61,13 @@ impl FrameRequester {
+         self.schedule_frame_in(Duration::ZERO);
+     }
+
++    /// Wake the normal draw path without rounding an already due paste to
++    /// the next Windows timer tick. Keep the same channel and frame limit.
++    pub(crate) fn schedule_paste_frame(&self) {
++        self.paste_pending.store(true, Ordering::Relaxed);
++        self.schedule_frame();
++    }
++
+     /// Schedule a frame draw to occur after the specified duration.
+     pub fn schedule_frame_in(&self, dur: Duration) {
+         let _ = self.frame_schedule_tx.send(frame_now() + dur);
+@@ -68,6 +81,7 @@ impl FrameRequester {
+         let (tx, _rx) = mpsc::unbounded_channel();
+         FrameRequester {
+             frame_schedule_tx: tx,
++            paste_pending: Arc::default(),
+         }
+     }
+ }
+@@ -82,6 +96,7 @@ struct FrameScheduler {
+     receiver: mpsc::UnboundedReceiver<Instant>,
+     draw_tx: broadcast::Sender<()>,
+     rate_limiter: FrameRateLimiter,
++    paste_pending: Arc<AtomicBool>,
+ }
+
+ impl FrameScheduler {
+@@ -91,6 +106,7 @@ impl FrameScheduler {
+             receiver,
+             draw_tx,
+             rate_limiter: FrameRateLimiter::default(),
++            paste_pending: Arc::default(),
+         }
+     }
+
+@@ -103,7 +119,14 @@ impl FrameScheduler {
+         let mut next_deadline: Option<Instant> = None;
+         loop {
+             let target = next_deadline.unwrap_or_else(|| frame_now() + ONE_YEAR);
+-            let deadline = tokio::time::sleep_until(target.into());
++            // The scheduler has already clamped this deadline. Only a
++            // completed paste can skip a sleep whose deadline has passed.
++            let paste_due = self.paste_pending.load(Ordering::Relaxed) && target <= frame_now();
++            let deadline = async {
++                if !paste_due {
++                    tokio::time::sleep_until(target.into()).await;
++                }
++            };
+             tokio::pin!(deadline);
+
+             tokio::select! {
+@@ -125,6 +148,7 @@ impl FrameScheduler {
+                         next_deadline = None;
+                         // Count before notifying so requests triggered by this draw survive.
+                         let coalesced = self.receiver.len();
++                        self.paste_pending.store(false, Ordering::Relaxed);
+                         self.rate_limiter.mark_emitted(frame_now());
+                         let _ = self.draw_tx.send(());
+
+@@ -154,12 +178,31 @@ mod tests {
+             (
+                 FrameRequester {
+                     frame_schedule_tx: tx,
++                    paste_pending: Arc::default(),
+                 },
+                 rx,
+             )
+         }
+     }
+
++    #[tokio::test(flavor = "current_thread", start_paused = true)]
++    async fn paste_skips_expired_timer_but_obeys_frame_limit() {
++        let (draw_tx, mut draw_rx) = broadcast::channel(16);
++        let requester = FrameRequester::new(draw_tx);
++        requester.schedule_paste_frame();
++        tokio::task::yield_now().await;
++        assert!(draw_rx.try_recv().is_ok());
++
++        requester.schedule_paste_frame();
++        requester.schedule_paste_frame();
++        tokio::task::yield_now().await;
++        assert!(draw_rx.try_recv().is_err());
++        time::advance(MIN_FRAME_INTERVAL + Duration::from_millis(2)).await;
++        tokio::task::yield_now().await;
++        assert!(draw_rx.try_recv().is_ok());
++        assert!(draw_rx.try_recv().is_err());
++    }
++
+     #[tokio::test(flavor = "current_thread", start_paused = true)]
+     async fn test_schedule_frame_immediate_triggers_once() {
+         let (draw_tx, mut draw_rx) = broadcast::channel(16);

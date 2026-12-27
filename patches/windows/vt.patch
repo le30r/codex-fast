@@ -1,18 +1,151 @@
 diff --git a/src/event/sys/windows/vt_input.rs b/src/event/sys/windows/vt_input.rs
+index c6b941f..ab73351 100644
 --- a/src/event/sys/windows/vt_input.rs
 +++ b/src/event/sys/windows/vt_input.rs
-@@ -187,6 +187,13 @@
+@@ -62,9 +62,22 @@ impl VtInput {
+     pub(crate) fn probe_result(&self) -> Option<crate::event::Win32InputMode> {
++        // Herdr's Ghostty screen answers DECRQM, but the bundled ConPTY
++        // handles Win32 key reports. Only relax the unknown-9001 response
++        // for this host. A missing reply or inactive paste still fails closed.
++        let herdr = std::env::var_os("HC_TERMINAL_ID").is_some_and(|id| !id.is_empty())
++            && std::env::var_os("TERM_PROGRAM").as_deref() == Some("ghostty".as_ref())
++            && std::env::var_os("CODEX_FAST_INPUT").as_deref() != Some("native".as_ref());
++        self.probe_result_for(herdr)
++    }
++
++    fn probe_result_for(&self, herdr: bool) -> Option<crate::event::Win32InputMode> {
+         use crate::event::Win32InputMode;
+         let probe = self.probe.as_ref()?;
+         match (probe.paste?, probe.win32?) {
+             (b'1' | b'3', b'1') => Some(Win32InputMode::Enabled),
+             (b'1' | b'3', b'2') => Some(Win32InputMode::Disabled),
++            // Start the normal reporting session (including ?9001h before
++            // VT input), and restore ordinary VT keys on exit or handoff.
++            (b'1' | b'3', b'0') if herdr => Some(Win32InputMode::Disabled),
+             _ => None,
+         }
+     }
+@@ -74,6 +87,18 @@ impl VtInput {
+             && key.virtual_key_code == 0
+             && !key.control_key_state.has_state(MODIFIER_FLAGS)
+         {
++            // Ordinary literal ASCII cannot finish a whitespace report or
++            // close the paste. An open frame has no pending Escape deadline.
++            if self.literal_paste
++                && key.repeat_count == 1
++                && key.u_char < 128
++                && key.u_char != u16::from(b'_')
++                && key.u_char != u16::from(b'~')
++                && self.high_surrogate.is_none()
++            {
++                self.buffer.push(key.u_char as u8);
++                return;
++            }
+             for _ in 0..key.repeat_count {
+                 self.push_wire_unit(key.u_char, surrogates);
+             }
+@@ -89,7 +114,10 @@ impl VtInput {
+     fn push_wire_unit(&mut self, unit: u16, surrogates: &mut Option<u16>) {
+         if self.literal_paste {
+             #[cfg(feature = "bracketed-paste")]
+-            if unit == u16::from(b'_') && win32_report::finish_whitespace_pair(&mut self.buffer) {
++            if unit == u16::from(b'_')
++                && self.buffer.last() == Some(&b'1')
++                && win32_report::finish_whitespace_pair(&mut self.buffer)
++            {
+                 return;
+             }
+             self.push_utf16(unit);
+@@ -187,6 +215,13 @@ impl VtInput {
      fn push_char(&mut self, ch: char) {
          let mut bytes = [0; 4];
          let encoded = ch.encode_utf8(&mut bytes).as_bytes();
 +        // Inside a paste the only CSI sequence that can complete the frame
 +        // ends in '~'. Keep report decoding and the final parser unchanged.
 +        #[cfg(feature = "bracketed-paste")]
-+        if ch != '~' && self.in_paste() {
++        if self.in_paste() && (ch != '~' || !self.buffer.ends_with(b"\x1b[201")) {
 +            self.buffer.extend_from_slice(encoded);
 +            return;
 +        }
          if self.buffer.starts_with(b"\x1b[<") && (ch == 'N' || self.buffer[3..].contains(&b'N')) {
              let recovering = self.buffer[3..].contains(&b'N');
              let previous_len = self.buffer.len();
-
+diff --git a/src/event/sys/windows/vt_input_tests.rs b/src/event/sys/windows/vt_input_tests.rs
+index 1123f4a..021cfdc 100644
+--- a/src/event/sys/windows/vt_input_tests.rs
++++ b/src/event/sys/windows/vt_input_tests.rs
+@@ -106,7 +106,7 @@ fn mode_replies_require_active_paste_and_restore_the_initial_reporting_mode() {
+         assert!(input.probing());
+         push(&mut input, &format!("\x1b[?2004;{paste}$y"));
+         assert!(!input.probing());
+-        assert_eq!(input.probe_result(), result);
++        assert_eq!(input.probe_result_for(false), result);
+         assert_eq!(
+             input.events,
+             [InternalEvent::Event(Event::Key(KeyCode::Char('z').into()))]
+@@ -163,3 +163,65 @@ fn malformed_reports_inside_paste_remain_literal() {
+         ))]
+     );
+ }
++
++#[test]
++fn herdr_requires_both_replies_and_active_framing() {
++    use crate::event::Win32InputMode::{Disabled, Enabled};
++    for (paste, win32, result) in [
++        (1, 0, Some(Disabled)),
++        (3, 0, Some(Disabled)),
++        (2, 0, None),
++        (0, 0, None),
++        (1, 4, None),
++        (1, 1, Some(Enabled)),
++        (1, 2, Some(Disabled)),
++    ] {
++        let mut input = VtInput::default();
++        input.start_probe();
++        push(&mut input, &format!("\x1b[?2004;{paste}$y"));
++        assert_eq!(input.probe_result_for(true), None);
++        push(&mut input, &format!("\x1b[?9001;{win32}$y"));
++        assert_eq!(input.probe_result_for(true), result);
++    }
++}
++
++#[test]
++#[cfg(feature = "bracketed-paste")]
++fn literal_fast_path_preserves_boundaries_and_following_keys() {
++    let mut input = VtInput::default();
++    let text = format!("{}~_1_~~\x1b[A界🦀\x1b[201x", "abc".repeat(4096));
++    push(&mut input, "\x1b[200~");
++    push(&mut input, &text);
++    push(&mut input, "\x1b[201");
++    assert!(input.events.is_empty());
++    push(&mut input, "~\x1b[1;5D\x1b[13;28;13;1;16;1_");
++    assert_eq!(
++        input.events,
++        [
++            InternalEvent::Event(Event::Paste(text)),
++            InternalEvent::Event(Event::Key(KeyEvent::new(
++                KeyCode::Left,
++                KeyModifiers::CONTROL
++            ))),
++            InternalEvent::Event(Event::Key(KeyEvent::new(
++                KeyCode::Enter,
++                KeyModifiers::SHIFT
++            ))),
++        ]
++    );
++}
++
++#[test]
++#[cfg(feature = "bracketed-paste")]
++fn literal_fast_path_does_not_skip_repeats_or_incomplete_utf16() {
++    let mut input = VtInput::default();
++    push(&mut input, "\x1b[200~");
++    for key in ["\x1b[0;0;97;1;0;3", "\x1b[0;0;55357;1;0;1"] {
++        input.push(win32_report::decode(key.as_bytes()).unwrap(), &mut None);
++    }
++    push(&mut input, "b\x1b[201~");
++    assert_eq!(
++        input.events,
++        [InternalEvent::Event(Event::Paste("aaa\u{fffd}b".into()))]
++    );
++}
